@@ -8,6 +8,105 @@ adds something, a **patch** fixes documentation or examples.
 We add fields to responses without a version bump. Treat unknown fields and
 unknown enum values as valid.
 
+## 1.6.0 — 2026-11-04
+
+### Live
+
+- **Modifying a reservation.** Change a confirmed reservation's dates, unit
+  or guests (adults, children's ages, pets) in two steps:
+  1. `POST /quotes` with `hold: true` and the reservation's
+     `partner_reservation_id` as `modifies_partner_reservation_id` (new,
+     optional). The availability check leaves out the reservation's own
+     current nights, so it can move to dates that overlap them. Everything
+     else is checked as for a new sale. The quote's
+     `cancellation_milestones` come from the terms frozen when you confirmed
+     the reservation — a modification does not change them.
+  2. `POST /reservations/{partner_reservation_id}/modify` with
+     `{ "quote_id": … }` and an `Idempotency-Key`. The response is the
+     reservation with the new dates, unit, guests, `total_price_minor`,
+     `breakdown` and `quote_id`, `status: "confirmed"`.
+  - Same property and same currency only: another property is
+    `422 BUSINESS_RULE_VIOLATION` with `rule: PROPERTY_CHANGE`, another
+    currency `rule: CURRENCY_CHANGE`.
+  - A cancelled reservation, a completed stay or one the property moved to
+    its waitlist is `409 CONFLICT` (`details.reason` =
+    `RESERVATION_CANCELLED` / `RESERVATION_COMPLETED` /
+    `RESERVATION_NOT_MODIFIABLE`) — already when you request the quote. A
+    quote for another reservation, or a quote of a new stay, is
+    `409 CONFLICT` with `details.reason = QUOTE_MISMATCH`; a quote created
+    before the reservation's last change, `QUOTE_SUPERSEDED`.
+  - Hold rules as for confirming: an expired hold can still be applied for
+    24 hours if the nights are free (`409 UNAVAILABLE` with
+    `details.reason = HOLD_EXPIRED` if not), then `410 QUOTE_EXPIRED`.
+  - **Money stays with you.** GlampSys does not charge or refund the guest
+    and issues no document; it records the price difference as settled by
+    you. **The guest hears nothing from GlampSys about the change** — tell
+    them yourself. Pre-arrival and stay emails move to the new dates.
+  - Your own modification does not come back to you as a
+    `reservation.modified` webhook.
+- `Quote` carries `modifies_partner_reservation_id` — the reservation the
+  quote prices a change of, or `null`.
+
+### Changed
+
+- `GET /reservations/{partner_reservation_id}` returns `quote_id`,
+  `total_price_minor` and `breakdown` of the quote last applied to the
+  reservation — after a modification, the modification's quote. `status`
+  is `modified` only when the property changed the reservation after your
+  last confirmation or modification.
+- The `409` of `POST /reservations/{partner_reservation_id}/modify` is
+  described by its own response (`ModifyConflict`); the generic `Conflict`
+  response, used only by that planned operation, is gone. Generated clients
+  may rename the type.
+
+## 1.5.0 — 2026-11-04
+
+### Live
+
+- **Webhooks.** GlampSys now pushes changes you did not make yourself to
+  your HTTPS endpoint, signed with your webhook secret
+  (`X-GlampSys-Signature: t=<unix>,v1=<hex HMAC-SHA256(secret, "<t>.<raw body>")>`).
+  See "Webhooks" in the contract's introduction and in `getting-started.md`.
+  - `availability.changed` — occupancy of a unit you can see in that
+    environment changed: a booking or cancellation, a moved stay, a manual
+    block, another partner's hold, a hold that expired, an OTA reservation.
+    Changes of one unit within 30 seconds arrive as one event; `from`/`to`
+    are inclusive and never in the past.
+  - `reservation.cancelled` — the property cancelled one of your
+    reservations. `cancellation_fee_minor`, `currency` and `cancelled_at`
+    are exactly what `GET /reservations/{partner_reservation_id}` returns.
+  - `reservation.modified` — the property changed the dates, unit or guest
+    count of one of your reservations; `previous` holds the values before.
+  - `reservation.restored` (new) — the property restored one of your
+    cancelled reservations; its nights are occupied again.
+  - `webhook.test` (new) — sent once when GlampSys operations tests your
+    endpoint.
+  - Your own API writes — holds, releasing a hold, confirming, cancelling —
+    are never echoed back to you.
+  - Any `2xx` within 10 seconds acknowledges. A `4xx` other than `408` and
+    `429` is final; anything else is retried after 1, 5, 30, 120 and 720
+    minutes (on `429` no sooner than `Retry-After`), then dropped and our
+    operations team is alerted.
+  - Delivery is at least once and in no guaranteed order: deduplicate on
+    `event_id` (= `X-GlampSys-Delivery-Id`) and re-read the current state.
+
+### Changed
+
+These webhooks were `planned` until this release; nothing was delivered
+under the old shape.
+
+- Every event carries `environment` (`production` / `sandbox`): one endpoint
+  receives both, so route on it. `X-GlampSys-Environment` repeats it.
+- Every event's `data` carries `partner_unit_id` (your own unit ID, or
+  `null` when the unit is not mapped) next to `unit_id`.
+- `reservation.modified` carries `number_of_guests` in `data` and in
+  `previous`, so a guest-count change is visible.
+- Dates in events are `YYYY-MM-DD` strings and timestamps bare ISO 8601
+  strings, as everywhere else in the contract (the planned schemas said
+  `format: date` / `format: date-time`).
+- A `4xx` from your endpoint other than `408` and `429` is final and not
+  retried (the planned description of `400` said it would be retried).
+
 ## 1.4.0 — 2026-10-14
 
 ### Live

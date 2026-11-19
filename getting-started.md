@@ -25,11 +25,13 @@ in the sandbox.
 | `POST /reservations/confirm` | live (1.3.0) — turn a held quote into a paid reservation |
 | `GET /reservations/{partner_reservation_id}`, `GET /reservations` | live (1.3.0) — look up one reservation, reconciliation feed |
 | `POST /reservations/{partner_reservation_id}/cancel` | live (1.4.0) — cancel a reservation and release its nights |
-| reservation modify, webhooks | planned — in the contract, marked `x-status: planned` |
+| webhooks `availability.changed`, `reservation.cancelled`, `reservation.modified`, `reservation.restored`, `webhook.test` | live (1.5.0) — GlampSys pushes changes you did not make |
+| `POST /reservations/{partner_reservation_id}/modify` | live (1.6.0) — change dates, unit or guests through a new quote |
 
-Planned operations are published early on purpose, so you can build against the
-final contract before we deploy them. Their shape will not change without a
-version bump.
+Every operation of the first release is live. When we publish an operation
+ahead of its go-live, it carries `x-status: planned` in the contract, so you can
+build against the final shape before we deploy it; that shape does not change
+without a version bump.
 
 ## Authentication
 
@@ -193,8 +195,51 @@ as `GET /reservations/{partner_reservation_id}` returns it, with
 - A stay that is over (`status: "completed"` — the departure day has passed)
   cannot be cancelled: `409 CONFLICT` with
   `error.details.reason = "RESERVATION_COMPLETED"`.
-- To change dates or the unit, cancel and confirm a new quote (modification is
-  planned).
+- To change dates, the unit or the guests, modify the reservation instead of
+  cancelling it (next section).
+
+### Modifying a reservation
+
+A change is two steps — the same quote-then-confirm as a new booking:
+
+1. `POST /quotes` with `hold: true`, the new stay (`unit_id`, `check_in`,
+   `check_out`, `guests`, the reservation's `currency`) and the reservation's
+   `partner_reservation_id` as `modifies_partner_reservation_id`. The
+   availability check leaves out the reservation's own current nights, so you
+   can shift a stay by a day on the same unit. Everything else is checked as
+   for a new sale. The quote's `cancellation_milestones` come from the terms
+   frozen when you confirmed the reservation: a change does not reset them.
+2. `POST /reservations/{partner_reservation_id}/modify` with
+   `{ "quote_id": "q_…" }` and an `Idempotency-Key`. The response is the
+   reservation with the new dates, unit, guests, `total_price_minor`,
+   `breakdown` and `quote_id`, `status: "confirmed"`. The new nights are
+   occupied and the old ones free in `GET /ari` at once.
+
+- **Same property, same currency.** A unit of another property is
+  `422 BUSINESS_RULE_VIOLATION` with `rule: PROPERTY_CHANGE`; another
+  currency `rule: CURRENCY_CHANGE`.
+- **What cannot be changed:** a cancelled reservation, a completed stay, or
+  one the property moved to its waitlist — `409 CONFLICT` with
+  `error.details.reason` `RESERVATION_CANCELLED`, `RESERVATION_COMPLETED` or
+  `RESERVATION_NOT_MODIFIABLE`, already at step 1.
+- **The quote must belong to the reservation.** A quote created for another
+  reservation, or without `modifies_partner_reservation_id`, is
+  `409 CONFLICT` with `error.details.reason = "QUOTE_MISMATCH"`. Of several
+  change quotes, only one created after the reservation's last change can be
+  applied; an older one is `409 CONFLICT` with
+  `error.details.reason = "QUOTE_SUPERSEDED"` — request a new quote.
+- **Holds** behave as when confirming: an expired hold can still be applied
+  for 24 hours if the nights are free (`409 UNAVAILABLE` with
+  `error.details.reason = "HOLD_EXPIRED"` when they are not), then
+  `410 QUOTE_EXPIRED`. Retrying with the same key replays the response; the
+  same quote with a new key is `409 QUOTE_ALREADY_USED`.
+- **GlampSys moves no money.** Collect the extra payment or refund the
+  difference yourself. GlampSys records the difference as settled by you, so
+  its books match the new price, and issues no document.
+- **GlampSys does not email the guest about the change** — tell the guest
+  yourself. The arrival and stay emails it plans move to the new dates.
+- Your own modification does not come back to you as a
+  `reservation.modified` webhook.
 
 ### Reconciliation
 
@@ -205,6 +250,9 @@ record changed at or after that instant, oldest change first, in pages of up to
 from it; a reservation can appear twice, so upsert by `reservation_id`.
 `GET /reservations/{partner_reservation_id}` returns one reservation with its
 current `status` (`confirmed`, `modified`, `cancelled`, `completed`).
+`modified` means the property changed the reservation after your last
+confirmation or modification; the price and `quote_id` are those of the quote
+you applied last.
 
 ### Holds: lifetime and caps
 
@@ -309,7 +357,7 @@ Limits are per partner and per class of endpoint, counted per minute:
 |---|---|---|
 | read | all `GET` | 600 / min |
 | quote | `POST /quotes` | 300 / min |
-| write | `POST /reservations/confirm`, `POST /reservations/{id}/cancel` (and modify when live), `DELETE /quotes` | 600 / min |
+| write | `POST /reservations/confirm`, `POST /reservations/{id}/modify`, `POST /reservations/{id}/cancel`, `DELETE /quotes` | 600 / min |
 
 The classes are independent. Exhausting `quote` — for example because a bot is
 hammering your booking form — does not consume the `write` bucket; write
@@ -319,14 +367,28 @@ requests still have their own limit. Over the limit you get
 `error.details.rule = "HOLD_LIMIT"` is the hold cap described above, not a
 request rate.
 
-## Webhooks (planned)
+## Webhooks
 
-We notify you when a reservation you created is cancelled or modified in
-GlampSys, and when availability of a mapped unit changes outside your own
-requests. `availability.changed` is a signal to pull `GET /ari` for the affected
-range — it does not carry prices.
+GlampSys tells you about changes you did not make yourself:
 
-Every delivery is signed:
+| Event | When |
+|---|---|
+| `availability.changed` | occupancy of a unit you can see changed — a booking, a cancellation, a moved stay, a manual block, another partner's hold, a hold that expired, an OTA reservation |
+| `reservation.cancelled` | the property cancelled one of your reservations in the GlampSys admin panel |
+| `reservation.modified` | the property moved one of your reservations (dates, unit) or changed its guest count |
+| `reservation.restored` | the property restored one of your cancelled reservations — its nights are occupied again |
+| `webhook.test` | GlampSys operations sent a test while you set up your endpoint |
+
+What you did through the API — holds, releasing a hold, confirming, modifying,
+cancelling — is **not** echoed back to you. `availability.changed` carries no prices; it
+tells you to pull `GET /ari` for that unit from `from` to `to` (both inclusive).
+Changes of the same unit within 30 seconds arrive as one event covering the
+whole range. Days in the past are never included.
+
+Give us an HTTPS endpoint; we issue a signing secret once. Each delivery is a
+`POST` with the event as JSON and these headers: `X-GlampSys-Event`,
+`X-GlampSys-Delivery-Id` (= `event_id`), `X-GlampSys-Delivery-Attempt`,
+`X-GlampSys-Environment` and the signature:
 
 ```
 X-GlampSys-Signature: t=1788950400,v1=5257a869…
@@ -340,8 +402,35 @@ To verify it:
 4. Reject the delivery if `t` is more than five minutes away from your clock.
    This stops a captured delivery from being replayed later.
 
-Respond with any `2xx` to acknowledge. Other responses are retried after 1 min,
-5 min, 30 min, 2 h and 12 h.
+```js
+import { createHmac, timingSafeEqual } from "node:crypto";
+
+function verify(rawBody, header, secret, nowSeconds = Math.floor(Date.now() / 1000)) {
+  const parts = Object.fromEntries(header.split(",").map((p) => p.split("=", 2)));
+  const t = Number(parts.t);
+  if (!Number.isInteger(t) || Math.abs(nowSeconds - t) > 300) return false;
+  const expected = createHmac("sha256", secret).update(`${t}.${rawBody}`).digest();
+  const got = Buffer.from(parts.v1 ?? "", "hex");
+  return got.length === expected.length && timingSafeEqual(got, expected);
+}
+```
+
+Respond with any `2xx` within 10 seconds; do the work afterwards. A `4xx`
+other than `408` and `429` tells us you rejected the event and we do not
+retry it. Anything else (timeout, network error, redirect, `408`, `429`,
+`5xx`) is retried after 1 min, 5 min, 30 min, 2 h and 12 h — on `429` no
+sooner than your `Retry-After`. After that the event is dropped and our
+operations team is alerted.
+
+Delivery is **at least once and in no guaranteed order**: deduplicate on
+`event_id`, and re-read the current state (`GET /ari`,
+`GET /reservations/{partner_reservation_id}`) instead of applying the event
+blindly. `GET /reservations?updated_since=` remains the way to catch up after
+your endpoint was down. Sandbox and production events go to the same
+endpoint; the body's `environment` says which one an event is about.
+
+Webhooks do not cover price or restriction changes; keep pulling `GET /ari`
+on your usual schedule for those.
 
 ## Support
 

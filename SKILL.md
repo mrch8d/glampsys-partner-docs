@@ -1,6 +1,6 @@
 ---
 name: glampsys-partner-api
-description: Build or maintain a booking-portal integration with the GlampSys Partner API v1 — glamping unit catalog, availability, indicative rates and stay restrictions (ARI), binding quotes with holds, confirmed reservations paid to the portal, their cancellation and reconciliation, and later modifications and webhooks. Use when writing code that calls https://glampsys.cz/api/partner/v1, maps GlampSys units to portal listings, syncs ARI with ETags, or handles errors, rate limits or webhook signatures from GlampSys.
+description: Build or maintain a booking-portal integration with the GlampSys Partner API v1 — glamping unit catalog, availability, indicative rates and stay restrictions (ARI), binding quotes with holds, confirmed reservations paid to the portal, their cancellation and reconciliation, webhooks about changes made by the property or other channels, and later modifications. Use when writing code that calls https://glampsys.cz/api/partner/v1, maps GlampSys units to portal listings, syncs ARI with ETags, or handles errors, rate limits or webhook signatures from GlampSys.
 ---
 
 # GlampSys Partner API v1 — integration skill
@@ -36,13 +36,14 @@ Base URL: `https://glampsys.cz/api/partner/v1`
 | `POST /quotes`, `GET`/`DELETE /quotes/{quote_id}` | live since 1.2.0 |
 | `POST /reservations/confirm`, `GET /reservations/{partner_reservation_id}`, `GET /reservations` | live since 1.3.0 |
 | `POST /reservations/{partner_reservation_id}/cancel` | live since 1.4.0 |
-| `POST /reservations/{id}/modify` | planned |
-| webhooks `reservation.cancelled`, `reservation.modified`, `availability.changed` | planned |
+| webhooks `availability.changed`, `reservation.cancelled`, `reservation.modified`, `reservation.restored`, `webhook.test` | live since 1.5.0 |
+| `POST /reservations/{partner_reservation_id}/modify` (+ `modifies_partner_reservation_id` on `POST /quotes`) | live since 1.6.0 |
 
-Planned operations carry `x-status: planned` in the contract. Calling one today
-returns `404 NOT_FOUND` with `error.details.reason = "UNKNOWN_ENDPOINT"`. You may
-build against their published shapes, but keep that code behind a feature flag
-and do not ship a flow that depends on them until the changelog marks them live.
+Every operation of the first release is live. An operation published ahead of
+its go-live carries `x-status: planned` in the contract; calling one returns
+`404 NOT_FOUND` with `error.details.reason = "UNKNOWN_ENDPOINT"`. You may build
+against such a shape, but keep that code behind a feature flag until the
+changelog marks it live.
 
 ## Ground rules
 
@@ -242,15 +243,47 @@ GET    /reservations?updated_since=…   reconciliation of what changed on Glamp
 - Retrying is safe: the same key replays the response; cancelling an already
   cancelled reservation with a new key is `200` with no new fee.
   `409 CONFLICT` with `error.details.reason = "RESERVATION_COMPLETED"` means
-  the stay is over. Changing dates = cancel + a new quote and confirm until
-  modify is live.
+  the stay is over. To change dates, unit or guests, modify instead.
 
-**Modify, webhooks (planned).**
+**Webhooks (live since 1.5.0).**
 
-- Webhooks are signed with `X-GlampSys-Signature: t=<unix>,v1=<hex>`:
-  compute `HMAC-SHA256(secret, "<t>.<raw body>")` over the raw body, compare in
-  constant time, reject `t` more than five minutes off. `availability.changed`
-  only tells you to pull `GET /ari` again; it carries no prices.
+- Verify every delivery: `X-GlampSys-Signature: t=<unix>,v1=<hex>`, where
+  `v1` = hex `HMAC-SHA256(secret, "<t>.<raw body>")` over the RAW body bytes
+  (never re-serialized JSON); compare in constant time; reject `t` more than
+  five minutes off.
+- Answer any `2xx` within 10 s and do the work asynchronously. `4xx` other
+  than `408`/`429` = you rejected it, no retry; anything else is retried
+  1, 5, 30, 120, 720 min later, then dropped.
+- At least once, unordered: deduplicate on `event_id`
+  (= `X-GlampSys-Delivery-Id`) and re-read state instead of applying the event:
+  `availability.changed` → `GET /ari` for `unit_id` from `from` to `to`
+  (inclusive, no prices in the event); `reservation.*` →
+  `GET /reservations/{partner_reservation_id}`.
+- Your own API writes (hold, release, confirm, modify, cancel) are never echoed back.
+- One endpoint serves both environments; branch on the body's `environment`.
+- Keep the `GET /reservations?updated_since=` reconciliation loop — webhooks
+  complement it, they do not replace it.
+
+**Modify (live since 1.6.0).**
+
+- Two steps: `POST /quotes` (`hold: true`) with
+  `modifies_partner_reservation_id` = the reservation's
+  `partner_reservation_id`, then
+  `POST /reservations/{partner_reservation_id}/modify` with `{ "quote_id" }`
+  and an `Idempotency-Key`. The response is the updated reservation
+  (`status: "confirmed"`, new `quote_id`).
+- The quote ignores the reservation's own nights, so a stay can shift onto
+  overlapping dates; all other rules apply as for a new sale. Milestones stay
+  those frozen at the original confirmation.
+- Same property and currency only (`422` with `rule` `PROPERTY_CHANGE` /
+  `CURRENCY_CHANGE`). Cancelled, completed or waitlisted reservations →
+  `409 CONFLICT` with `details.reason`. A quote of another reservation or of a
+  new stay → `409 CONFLICT`, `QUOTE_MISMATCH`; a quote created before the
+  reservation's last change → `QUOTE_SUPERSEDED` (re-quote).
+- Expired hold: 24 h grace if the nights are free (`409 UNAVAILABLE`,
+  `HOLD_EXPIRED` if not), then `410`.
+- You settle the price difference with the guest; GlampSys records it, sends
+  the guest nothing and moves its planned arrival/stay emails.
 
 ## Sandbox acceptance checklist
 

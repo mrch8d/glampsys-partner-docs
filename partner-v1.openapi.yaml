@@ -33,13 +33,14 @@
 #     has to accept exactly that. A timestamp on a deployed endpoint
 #     (`expires_at`, `created_at`, milestone `from` / `until`) is a bare
 #     `type: string` like `generated_at` above.
-#   - `planned` endpoints (reservation modify, webhooks) still use
+#   - `planned` endpoints (none since 1.6.0) still use
 #     `format: date` / `format: date-time`, matching the rest of this repo's
 #     contract convention (`CreateBookingBody.checkIn`). No route depends on
 #     that shape yet; whoever deploys one switches it to the two rules above
 #     in the same change, as `GET /ari` (1.1.0), the quote endpoints (1.2.0),
-#     the reservation confirm / lookup / list endpoints (1.3.0) and
-#     reservation cancel (1.4.0) did.
+#     the reservation confirm / lookup / list endpoints (1.3.0),
+#     reservation cancel (1.4.0), the webhook event schemas (1.5.0) and
+#     reservation modify (1.6.0) did.
 #   - a date used as a QUERY PARAMETER never uses `format: date` (query
 #     strings are always strings; `useDates` would make them `zod.date()`
 #     with no coercion). It uses `type: string` with a `YYYY-MM-DD` pattern
@@ -48,7 +49,7 @@
 openapi: 3.1.0
 info:
   title: GlampSys Partner API
-  version: 1.4.0
+  version: 1.6.0
   description: |
     The GlampSys Partner API lets a booking channel (Glamping.cz first) read
     unit availability and rates, price a stay, hold inventory, and confirm,
@@ -57,14 +58,14 @@ info:
 
     ## Status of this document
 
-    This contract already describes every endpoint planned for the first
-    release. Endpoints not yet live are marked `x-status: planned` on
-    the operation and say so again in their description. Calling one today
-    returns `404 NOT_FOUND` in the standard error envelope with
-    `error.details.reason` set to `UNKNOWN_ENDPOINT` — that `reason` is how you
-    tell "not deployed yet" apart from a 404 for a unit, quote or reservation
-    that does not exist. Build against the whole contract; GlampSys will
-    announce each endpoint's go-live in the changelog.
+    This contract describes every endpoint of the first release, and since
+    1.6.0 all of them are live. An endpoint published ahead of its go-live
+    is marked `x-status: planned` on the operation and says so again in its
+    description. Calling one returns `404 NOT_FOUND` in the standard error
+    envelope with `error.details.reason` set to `UNKNOWN_ENDPOINT` — that
+    `reason` is how you tell "not deployed yet" apart from a 404 for a unit,
+    quote or reservation that does not exist. GlampSys announces each
+    endpoint's go-live in the changelog.
 
     ## Authentication
 
@@ -181,6 +182,56 @@ info:
     | 429 | `RATE_LIMITED` |
     | 500 | `INTERNAL_ERROR` |
     | 503 | `TEMPORARILY_UNAVAILABLE` |
+
+    ## Webhooks
+
+    GlampSys pushes changes to you instead of you polling for them. Register
+    an HTTPS endpoint with GlampSys; GlampSys issues a signing secret, shown
+    once. Every delivery is a `POST` whose JSON body is one event — see the
+    `webhooks` section of this document — with these headers:
+
+    | Header | Meaning |
+    |---|---|
+    | `X-GlampSys-Event` | the body's `event_type` |
+    | `X-GlampSys-Delivery-Id` | the body's `event_id` — deduplicate on it |
+    | `X-GlampSys-Delivery-Attempt` | `1` for the first attempt, then `2`, `3`, … |
+    | `X-GlampSys-Environment` | `production` or `sandbox` (also `environment` in the body) |
+    | `X-GlampSys-Signature` | `t=<unix seconds>,v1=<hex>` |
+
+    **Verify every delivery.** `v1` is the lowercase hex HMAC-SHA256 of the
+    string `<t>.<raw request body>`, keyed with your signing secret. Compute
+    it over the raw bytes exactly as received — not over re-serialized JSON —
+    compare in constant time, and reject a `t` more than 5 minutes away from
+    your clock. Generating a new secret in GlampSys invalidates the old one
+    immediately.
+
+    **Answer fast with any `2xx`.** GlampSys waits 10 seconds and does not
+    follow redirects. A `4xx` other than `408` and `429` means your endpoint
+    rejected the event; it is not retried. Anything else — timeout, network
+    error, `3xx`, `408`, `429`, `5xx` — is retried 1, 5, 30, 120 and 720
+    minutes after the previous attempt (on `429` no sooner than
+    `Retry-After`), about 15 hours in all. After the last attempt the event
+    is dropped and GlampSys operations is alerted.
+
+    **At least once, in no guaranteed order.** The same `event_id` can arrive
+    twice, and an older event can arrive after a newer one (a retry, for
+    example). Treat a webhook as a prompt to re-read: `GET /ari` for
+    `availability.changed`, `GET /reservations/{partner_reservation_id}` for
+    the reservation events. `GET /reservations?updated_since=` stays your
+    reconciliation feed for anything missed while your endpoint was down.
+
+    **Your own changes are not echoed back.** A hold, a hold release, a
+    confirmation, a modification or a cancellation you make through this API
+    does not come back to you as a webhook. Changes made by anyone else do: the property in
+    the GlampSys admin panel, the property's own website, other channels,
+    another partner, a hold that expired.
+
+    **Sandbox and production share your endpoint.** Events about the sandbox
+    property carry `"environment": "sandbox"`; route or ignore them on that
+    field.
+
+    Webhooks do not cover price or restriction changes (rates, minimum stay,
+    seasons); keep re-pulling `GET /ari` on your usual schedule for those.
 
     ## Money
 
@@ -908,9 +959,10 @@ paths:
       summary: Look up a reservation
       description: |
         Returns the reservation as GlampSys currently has it: `status`
-        (`confirmed`, `modified` — its unit or dates were changed after
-        confirmation, `cancelled`, or `completed` — the stay is over), its
-        dates and guests, the price you confirmed, and — once cancelled — the
+        (`confirmed`, `modified` — the property changed its unit or dates
+        after your last confirm or modify, `cancelled`, or `completed` — the
+        stay is over), its dates and guests, the price you confirmed (or last
+        modified to), and — once cancelled — the
         cancellation fee in your currency and when it was cancelled.
 
         A reservation made with another partner's token, or with the other
@@ -942,20 +994,43 @@ paths:
   /reservations/{partner_reservation_id}/modify:
     post:
       operationId: modifyReservation
-      x-status: planned
       tags: [Reservations]
       summary: Apply a re-priced quote to an existing reservation
       description: |
-        **Status: planned, not yet deployed.**
+        Changes a confirmed reservation's dates, unit and/or guests (adults,
+        children's ages, pets) — always within the same property and
+        currency. Modification is two steps, not one call:
 
-        Changes a confirmed reservation's dates, unit and/or guest count.
-        Modification is two steps, not one call: first price the change with
-        `POST /quotes`, passing this reservation's
-        `partner_reservation_id` as `modifies_partner_reservation_id` so the
-        new quote's availability check excludes the reservation's own
-        current nights; then confirm that quote here. A reservation that is
-        already `cancelled` or `completed` cannot be modified
-        (`409 CONFLICT`).
+        1. Price the change with `POST /quotes` (`hold: true`), passing this
+           reservation's `partner_reservation_id` as
+           `modifies_partner_reservation_id`. The availability check leaves
+           out the reservation's own current nights.
+        2. Confirm that quote here with `{ "quote_id": … }`.
+
+        The response is the reservation as
+        `GET /reservations/{partner_reservation_id}` returns it, with the new
+        dates, unit, guests, `total_price_minor`, `breakdown` and `quote_id`.
+        The hold rules are the confirm rules: a quote whose hold expired can
+        still be applied for 24 hours if the nights are still free
+        (`409 UNAVAILABLE` with `details.reason = HOLD_EXPIRED` if not), then
+        `410 QUOTE_EXPIRED`.
+
+        **Money stays with you.** GlampSys does not charge or refund the
+        guest and issues no document. It records the price difference as
+        settled by you — an extra payment you collected, or money you returned
+        — so its books match the new price.
+
+        **The guest hears nothing from GlampSys about the change**; tell the
+        guest yourself. Pre-arrival and stay emails are rescheduled to the new
+        dates. Cancellation terms do not change: the reservation keeps those
+        frozen when you confirmed it.
+
+        A cancelled reservation, a completed stay and one the property moved
+        to its waitlist cannot be modified (`409 CONFLICT`). A quote created
+        for another reservation, or without `modifies_partner_reservation_id`,
+        is `409 CONFLICT` with `details.reason = QUOTE_MISMATCH`. Only a quote
+        created after the reservation's last change can be applied; an older
+        one is `409 CONFLICT` with `details.reason = QUOTE_SUPERSEDED`.
       parameters:
         - $ref: "#/components/parameters/PartnerReservationIdPath"
         - name: Idempotency-Key
@@ -993,11 +1068,13 @@ paths:
         "404":
           $ref: "#/components/responses/NotFound"
         "409":
-          $ref: "#/components/responses/Conflict"
+          $ref: "#/components/responses/ModifyConflict"
         "410":
           $ref: "#/components/responses/Gone"
         "413":
           $ref: "#/components/responses/PayloadTooLarge"
+        "422":
+          $ref: "#/components/responses/UnprocessableEntity"
         "429":
           $ref: "#/components/responses/TooManyRequests"
 
@@ -1124,17 +1201,19 @@ webhooks:
   reservation.cancelled:
     post:
       operationId: webhookReservationCancelled
-      x-status: planned
       tags: [Reservations]
       summary: A reservation of this partner's was cancelled
       description: |
-        **Status: planned, not yet deployed.**
-
         Fired when one of this partner's reservations is cancelled —
         including a cancellation made from the GlampSys admin panel, not only
         `POST /reservations/{id}/cancel`. A cancellation the partner's own
         API call caused is **not** re-delivered as a webhook to that same
         partner; you already know about it from the call's response.
+
+        `cancellation_fee_minor`, `currency` and `cancelled_at` are exactly
+        what `GET /reservations/{partner_reservation_id}` returns for the
+        cancelled reservation. GlampSys never refunds the guest and never
+        collects the fee; settle it with the property under your agreement.
       requestBody:
         required: true
         content:
@@ -1144,11 +1223,13 @@ webhooks:
             example:
               event_id: evt_01J9Z8QXG3K4M5N6P7Q8R9S0T1
               event_type: reservation.cancelled
-              created_at: "2026-09-10T09:00:00.000Z"
+              created_at: "2026-09-10T09:00:05.000Z"
+              environment: production
               data:
                 reservation_id: res_01J9Z8QXG3K4M5N6P7Q8R9S0T1
                 partner_reservation_id: GCZ-ORDER-99182
                 unit_id: unit_123
+                partner_unit_id: GCZ-4410
                 check_in: "2026-10-01"
                 check_out: "2026-10-04"
                 cancellation_fee_minor: 0
@@ -1158,24 +1239,21 @@ webhooks:
         "200":
           description: Acknowledged. Any 2xx counts as delivered.
         "400":
-          description: Rejected by the partner's endpoint. GlampSys retries
-            per the delivery's retry schedule (not on `408`/`429`, which are
-            treated as transient and retried too — this is only the case
-            where the partner's own validation refused the payload).
+          description: Your endpoint rejected the event. A `4xx` other than
+            `408` and `429` is final — GlampSys does not retry it.
 
   reservation.modified:
     post:
       operationId: webhookReservationModified
-      x-status: planned
       tags: [Reservations]
       summary: A reservation of this partner's was modified
       description: |
-        **Status: planned, not yet deployed.**
-
         Fired when a reservation's dates, unit or guest count change —
         including a change made from the GlampSys admin panel. As with
         `reservation.cancelled`, a change caused by this same partner's own
         `POST /reservations/{id}/modify` call is not re-delivered to them.
+        The price GlampSys recorded does not change with a modification made
+        by the property; the money stays with you.
       requestBody:
         required: true
         content:
@@ -1186,39 +1264,81 @@ webhooks:
               event_id: evt_01J9Z8QXG3M0P1Q2R3S4T5V6W7
               event_type: reservation.modified
               created_at: "2026-09-10T09:10:00.000Z"
+              environment: production
               data:
                 reservation_id: res_01J9Z8QXG3K4M5N6P7Q8R9S0T1
                 partner_reservation_id: GCZ-ORDER-99182
                 unit_id: unit_123
+                partner_unit_id: GCZ-4410
                 check_in: "2026-10-02"
                 check_out: "2026-10-05"
+                number_of_guests: 3
                 previous:
                   unit_id: unit_123
+                  partner_unit_id: GCZ-4410
                   check_in: "2026-10-01"
                   check_out: "2026-10-04"
+                  number_of_guests: 3
       responses:
         "200":
           description: Acknowledged. Any 2xx counts as delivered.
         "400":
-          description: Rejected by the partner's endpoint. GlampSys retries
-            per the delivery's retry schedule.
+          description: Your endpoint rejected the event. A `4xx` other than
+            `408` and `429` is final — GlampSys does not retry it.
+
+  reservation.restored:
+    post:
+      operationId: webhookReservationRestored
+      tags: [Reservations]
+      summary: A cancelled reservation of this partner's was restored
+      description: |
+        Fired when the property restores (un-cancels) one of your cancelled
+        reservations from the GlampSys admin panel. Its nights are occupied
+        again under the dates and unit in `data`. If you already refunded
+        the guest, settle it with the property — GlampSys charges nobody.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ReservationRestoredEvent"
+            example:
+              event_id: evt_01J9Z8QXG3R5S6T7V8W9X0Y1Z2
+              event_type: reservation.restored
+              created_at: "2026-09-11T08:00:00.000Z"
+              environment: production
+              data:
+                reservation_id: res_01J9Z8QXG3K4M5N6P7Q8R9S0T1
+                partner_reservation_id: GCZ-ORDER-99182
+                unit_id: unit_123
+                partner_unit_id: GCZ-4410
+                check_in: "2026-10-01"
+                check_out: "2026-10-04"
+                number_of_guests: 3
+      responses:
+        "200":
+          description: Acknowledged. Any 2xx counts as delivered.
+        "400":
+          description: Your endpoint rejected the event. A `4xx` other than
+            `408` and `429` is final — GlampSys does not retry it.
 
   availability.changed:
     post:
       operationId: webhookAvailabilityChanged
-      x-status: planned
       tags: [ARI]
       summary: Availability changed for one or more of the partner's units
       description: |
-        **Status: planned, not yet deployed.**
-
         Fired after a hold, a hold's expiry, a booking, a cancellation, or a
-        manual block changes what `GET /ari` would return for a unit.
+        manual block changes what `GET /ari` would return for a unit you can
+        see in that environment.
         Deliveries are coalesced per partner and per unit within a short
         window, so a burst of holds produces one webhook covering the whole
         affected date range, not one per change — treat `from`/`to` as "re-pull
         `GET /ari` for this unit across this range", not as an exhaustive
-        list of the days that changed.
+        list of the days that changed. Both ends are inclusive; `to` may be
+        a departure day. Past days are never included: a range that starts
+        in the past starts today, and a change that lies wholly in the past
+        sends nothing. The window is 30 seconds unless agreed otherwise.
       requestBody:
         required: true
         content:
@@ -1229,16 +1349,44 @@ webhooks:
               event_id: evt_01J9Z8QXG3P8Q9R0S1T2U3V4W5
               event_type: availability.changed
               created_at: "2026-09-10T09:15:00.000Z"
+              environment: production
               data:
                 unit_id: unit_123
+                partner_unit_id: GCZ-4410
                 from: "2026-10-01"
                 to: "2026-10-05"
       responses:
         "200":
           description: Acknowledged. Any 2xx counts as delivered.
         "400":
-          description: Rejected by the partner's endpoint. GlampSys retries
-            per the delivery's retry schedule.
+          description: Your endpoint rejected the event. A `4xx` other than
+            `408` and `429` is final — GlampSys does not retry it.
+
+  webhook.test:
+    post:
+      operationId: webhookTest
+      tags: [Meta]
+      summary: A test event sent on request
+      description: |
+        Sent only when GlampSys operations presses "send test event" while you
+        set up your endpoint — once, with no retries. Verify its signature
+        like any other event and answer `2xx`; it carries no change.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/WebhookTestEvent"
+            example:
+              event_id: evt_01J9Z8QXG3T1V2W3X4Y5Z6A7B8
+              event_type: webhook.test
+              created_at: "2026-09-10T09:20:00.000Z"
+              environment: sandbox
+              data:
+                message: Test event sent from the GlampSys partner registry. No action needed.
+      responses:
+        "200":
+          description: Acknowledged. Any 2xx counts as delivered.
 
 components:
   securitySchemes:
@@ -1369,22 +1517,6 @@ components:
               code: NOT_FOUND
               message: Resource not found.
               request_id: req_01J9Z8QXG3K4M5N6P7Q8R9S0T1
-    Conflict:
-      description: The request conflicts with the resource's current state
-        (e.g. trying to modify a reservation that is already `cancelled` or
-        `completed`).
-      headers:
-        X-Request-ID:
-          $ref: "#/components/headers/RequestId"
-      content:
-        application/json:
-          schema:
-            $ref: "#/components/schemas/Error"
-          example:
-            error:
-              code: CONFLICT
-              message: Reservation is already cancelled and cannot be modified.
-              request_id: req_01J9Z8QXG3K4M5N6P7Q8R9S0T1
     CancelConflict:
       description: |
         The reservation was not cancelled — `error.code` says why:
@@ -1509,11 +1641,48 @@ components:
               details:
                 status: expired
                 expires_at: "2026-09-10T08:30:00.000Z"
+    ModifyConflict:
+      description: |
+        The reservation was not changed — `error.code` says why:
+
+        - `CONFLICT` with `details.reason`:
+          `RESERVATION_CANCELLED` / `RESERVATION_COMPLETED` /
+          `RESERVATION_NOT_MODIFIABLE` (the reservation cannot be changed any
+          more), `QUOTE_MISMATCH` (the quote does not price a change of this
+          reservation) or `QUOTE_SUPERSEDED` (the reservation was already
+          changed with a quote created after this one — request a new
+          quote).
+        - `QUOTE_ALREADY_USED` — the quote was already applied (by a request
+          with a different `Idempotency-Key`).
+        - `UNAVAILABLE` — the new stay can no longer be sold:
+          `details.reason = HOLD_EXPIRED` (the hold expired and the dates are
+          gone) or `SALES_PAUSED` (the owner paused sales over the dates).
+        - `IDEMPOTENCY_KEY_REUSED` — the key was used for a different request,
+          or the original request is still running
+          (`details.state = in_progress`).
+
+        In every case the reservation keeps its previous dates, unit, guests
+        and price.
+      headers:
+        X-Request-ID:
+          $ref: "#/components/headers/RequestId"
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          example:
+            error:
+              code: CONFLICT
+              message: The quote prices a change of a different reservation.
+              request_id: req_01J9Z8QXG3K4M5N6P7Q8R9S0T1
+              details:
+                reason: QUOTE_MISMATCH
     UnprocessableEntity:
       description: Syntactically valid but rejected by a business rule —
         `error.details.rule` says which one (`CURRENCY`, `CAPACITY`,
         `BOOKING_WINDOW`, `OUT_OF_SEASON`, `ARRIVAL_DAY`, `DEPARTURE_DAY`,
-        `MIN_STAY`), and the rest of `details` carries the rule's limit.
+        `MIN_STAY`, and for a change of a reservation `PROPERTY_CHANGE` or
+        `CURRENCY_CHANGE`), and the rest of `details` carries the rule's limit.
       headers:
         X-Request-ID:
           $ref: "#/components/headers/RequestId"
@@ -2312,6 +2481,25 @@ components:
             `Reservation.partner_reservation_reference` if this quote is
             later confirmed — purely for the partner's own
             cross-referencing, GlampSys does not interpret it.
+        modifies_partner_reservation_id:
+          type: string
+          pattern: '^[A-Za-z0-9._:-]{1,128}$'
+          description: |
+            Prices a change of one of your existing reservations instead of a
+            new stay — then confirm it with
+            `POST /reservations/{partner_reservation_id}/modify`. The
+            reservation's own current nights do not count as occupied, so it
+            can move into dates that overlap its current stay. The change has
+            to stay at the same property (`422 BUSINESS_RULE_VIOLATION`,
+            `details.rule = PROPERTY_CHANGE`) and in the reservation's
+            currency (`details.rule = CURRENCY_CHANGE`). A cancelled
+            reservation, a completed stay or one on the property's waitlist
+            cannot be modified (`409 CONFLICT`, `details.reason` =
+            `RESERVATION_CANCELLED` / `RESERVATION_COMPLETED` /
+            `RESERVATION_NOT_MODIFIABLE`); an unknown one is `404`. The
+            quote's `cancellation_milestones` follow the cancellation terms
+            frozen when the reservation was confirmed, not the property's
+            current ones.
 
     QuoteStatus:
       type: string
@@ -2374,6 +2562,12 @@ components:
         - expires_at
         - created_at
       properties:
+        modifies_partner_reservation_id:
+          type: [string, "null"]
+          description: The reservation this quote prices a change of
+            (`modifies_partner_reservation_id` of the request), or `null` for
+            a quote of a new stay. Added in 1.6.0; may be absent in responses
+            from earlier versions.
         quote_id:
           description: '`null` when this quote was created with `hold: false`
             (nothing to reference later).'
@@ -2623,11 +2817,14 @@ components:
           $ref: "#/components/schemas/ReservationStatus"
         quote_id:
           type: [string, "null"]
-          description: The quote this reservation was confirmed from.
+          description: The quote this reservation was confirmed from, or the
+            quote of its latest modification through
+            `POST /reservations/{partner_reservation_id}/modify`.
         unit_id:
           type: string
           description: The unit the reservation is on now (the operator may
-            have moved it — then `status` is `modified`).
+            have moved it — then `status` is `modified`; a change you made
+            through `/modify` keeps it `confirmed`).
         partner_unit_id:
           type: [string, "null"]
           description: Your identifier for that unit, when one is mapped.
@@ -2697,14 +2894,14 @@ components:
           description: Pass as `cursor` to get the next page; `null` on the
             last page.
 
-    # ── Reservations: modify (planned), cancel ─────────────────────────────
+    # ── Reservations: modify, cancel ───────────────────────────────────────
     ModifyReservationBody:
       type: object
       required: [quote_id]
       properties:
         quote_id:
           type: string
-          description: A quote created with this reservation's
+          description: A held quote created with this reservation's
             `partner_reservation_id` as `modifies_partner_reservation_id`.
 
     CancelReservationBody:
@@ -2717,29 +2914,47 @@ components:
             `guest_request`). Never shown to guests or property staff
             verbatim. Optional; the body itself is optional.
 
-    # ── Webhooks (planned) ─────────────────────────────────────────────────
+    # ── Webhooks (1.5.0) ───────────────────────────────────────────────────
     # Each event below inlines its own single-value `event_type` enum rather
-    # than sharing one three-value enum — a partner integrating just
+    # than sharing one multi-value enum — a partner integrating just
     # `availability.changed` should never see `reservation.cancelled` show up
-    # in that field's type.
+    # in that field's type. Dates are `YYYY-MM-DD` strings and timestamps bare
+    # strings, as on every deployed endpoint (see the file header).
+    WebhookEnvironment:
+      type: string
+      enum: [production, sandbox]
+      description: The environment the event is about. Sandbox and production
+        events go to the same endpoint; route or ignore on this field.
+
+    WebhookDate:
+      type: string
+      pattern: '^\d{4}-\d{2}-\d{2}$'
+      example: "2026-10-01"
+
     ReservationCancelledEvent:
       type: object
-      required: [event_id, event_type, created_at, data]
+      required: [event_id, event_type, created_at, environment, data]
       properties:
         event_id:
           type: string
+          description: Unique per event; the same value as the
+            `X-GlampSys-Delivery-Id` header. Deduplicate on it.
           example: evt_01J9Z8QXG3K4M5N6P7Q8R9S0T1
         event_type:
           type: string
           enum: [reservation.cancelled]
         created_at:
           type: string
+          description: When GlampSys created the event (ISO 8601 UTC).
+        environment:
+          $ref: "#/components/schemas/WebhookEnvironment"
         data:
           type: object
           required:
             - reservation_id
             - partner_reservation_id
             - unit_id
+            - partner_unit_id
             - check_in
             - check_out
             - cancellation_fee_minor
@@ -2752,23 +2967,27 @@ components:
               type: string
             unit_id:
               type: string
+            partner_unit_id:
+              type: [string, "null"]
+              description: Your own ID of the unit, when it is mapped.
             check_in:
-              type: string
-              format: date
+              $ref: "#/components/schemas/WebhookDate"
             check_out:
-              type: string
-              format: date
+              $ref: "#/components/schemas/WebhookDate"
             cancellation_fee_minor:
               type: integer
+              description: The same value `GET /reservations/{partner_reservation_id}`
+                returns — what the property's cancellation policy charges, in
+                `currency`, minor units. Recorded, never collected by GlampSys.
             currency:
               $ref: "#/components/schemas/Currency"
             cancelled_at:
               type: string
-              format: date-time
+              description: When the reservation was cancelled (ISO 8601 UTC).
 
     ReservationModifiedEvent:
       type: object
-      required: [event_id, event_type, created_at, data]
+      required: [event_id, event_type, created_at, environment, data]
       properties:
         event_id:
           type: string
@@ -2777,9 +2996,11 @@ components:
           enum: [reservation.modified]
         created_at:
           type: string
+        environment:
+          $ref: "#/components/schemas/WebhookEnvironment"
         data:
           type: object
-          required: [reservation_id, partner_reservation_id, unit_id, check_in, check_out, previous]
+          required: [reservation_id, partner_reservation_id, unit_id, partner_unit_id, check_in, check_out, number_of_guests, previous]
           properties:
             reservation_id:
               type: string
@@ -2787,30 +3008,68 @@ components:
               type: string
             unit_id:
               type: string
+            partner_unit_id:
+              type: [string, "null"]
             check_in:
-              type: string
-              format: date
+              $ref: "#/components/schemas/WebhookDate"
             check_out:
-              type: string
-              format: date
+              $ref: "#/components/schemas/WebhookDate"
+            number_of_guests:
+              type: [integer, "null"]
+              description: Adults and children together, as the property
+                recorded them.
             previous:
               type: object
-              description: The reservation's unit and dates immediately
-                before this modification.
-              required: [unit_id, check_in, check_out]
+              description: The reservation's unit, dates and guest count
+                immediately before this modification.
+              required: [unit_id, partner_unit_id, check_in, check_out, number_of_guests]
               properties:
                 unit_id:
                   type: string
+                partner_unit_id:
+                  type: [string, "null"]
                 check_in:
-                  type: string
-                  format: date
+                  $ref: "#/components/schemas/WebhookDate"
                 check_out:
-                  type: string
-                  format: date
+                  $ref: "#/components/schemas/WebhookDate"
+                number_of_guests:
+                  type: [integer, "null"]
+
+    ReservationRestoredEvent:
+      type: object
+      required: [event_id, event_type, created_at, environment, data]
+      properties:
+        event_id:
+          type: string
+        event_type:
+          type: string
+          enum: [reservation.restored]
+        created_at:
+          type: string
+        environment:
+          $ref: "#/components/schemas/WebhookEnvironment"
+        data:
+          type: object
+          required: [reservation_id, partner_reservation_id, unit_id, partner_unit_id, check_in, check_out, number_of_guests]
+          properties:
+            reservation_id:
+              type: string
+            partner_reservation_id:
+              type: string
+            unit_id:
+              type: string
+            partner_unit_id:
+              type: [string, "null"]
+            check_in:
+              $ref: "#/components/schemas/WebhookDate"
+            check_out:
+              $ref: "#/components/schemas/WebhookDate"
+            number_of_guests:
+              type: [integer, "null"]
 
     AvailabilityChangedEvent:
       type: object
-      required: [event_id, event_type, created_at, data]
+      required: [event_id, event_type, created_at, environment, data]
       properties:
         event_id:
           type: string
@@ -2819,20 +3078,40 @@ components:
           enum: [availability.changed]
         created_at:
           type: string
+        environment:
+          $ref: "#/components/schemas/WebhookEnvironment"
         data:
           type: object
-          required: [unit_id, from, to]
+          required: [unit_id, partner_unit_id, from, to]
           properties:
             unit_id:
               type: string
+            partner_unit_id:
+              type: [string, "null"]
             from:
-              type: string
-              format: date
-              description: Coalesced range start — re-pull `GET /ari` for
-                this unit from here.
+              $ref: "#/components/schemas/WebhookDate"
             to:
+              $ref: "#/components/schemas/WebhookDate"
+
+    WebhookTestEvent:
+      type: object
+      required: [event_id, event_type, created_at, environment, data]
+      properties:
+        event_id:
+          type: string
+        event_type:
+          type: string
+          enum: [webhook.test]
+        created_at:
+          type: string
+        environment:
+          $ref: "#/components/schemas/WebhookEnvironment"
+        data:
+          type: object
+          required: [message]
+          properties:
+            message:
               type: string
-              format: date
 
     # ── Errors ───────────────────────────────────────────────────────────
     ErrorCode:
