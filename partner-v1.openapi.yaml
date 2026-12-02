@@ -49,7 +49,7 @@
 openapi: 3.1.0
 info:
   title: GlampSys Partner API
-  version: 1.6.0
+  version: 1.7.0
   description: |
     The GlampSys Partner API lets a booking channel (Glamping.cz first) read
     unit availability and rates, price a stay, hold inventory, and confirm,
@@ -138,10 +138,16 @@ info:
     class of endpoint: reads (`GET` requests), quoting (`POST /quotes`), and
     writes (everything else that mutates state). Exhausting the quote limit —
     for example because a bot hammered your search page — never blocks a
-    reservation confirmation; a guest who already paid is never rejected for
-    rate-limit reasons. Exceeding a limit returns `429 RATE_LIMITED` with a
-    `Retry-After` header (seconds) and `error.details.class` naming which
-    limit was hit.
+    reservation confirmation. Exceeding a limit returns `429 RATE_LIMITED`
+    with a `Retry-After` header (seconds) and `error.details.class` naming
+    which limit was hit.
+
+    **A paid reservation is never rejected for rate-limit reasons.**
+    `POST /reservations/confirm`, `POST /reservations/{partner_reservation_id}/modify`
+    and `POST /reservations/{partner_reservation_id}/cancel` count towards
+    the write limit but are never answered with `429`, even when the write
+    limit is exhausted — GlampSys treats that as an anomaly and investigates
+    it on its side. `DELETE /quotes/{quote_id}` is still limited.
 
     `POST /quotes` with `hold: true` has a second, separate cap: the number
     of holds you may have active at once — overall (per environment) and per
@@ -149,6 +155,17 @@ info:
     `error.details.rule` set to `HOLD_LIMIT` instead of `details.class`, and
     `Retry-After` set to the seconds until your oldest active hold in that
     scope expires. `DELETE /quotes/{quote_id}` frees a slot immediately.
+
+    Failed authentication has its own cap per source IP address: after 100
+    requests answered `401` or `403` by authentication (missing, unknown or
+    revoked token, paused account, IP outside the allow-list) within 15
+    minutes, further requests from that IP get `429 RATE_LIMITED` with
+    `error.details.rule = AUTH_FAILURES` and `Retry-After` (seconds until the
+    15 minutes are up). Successfully authenticated requests never count
+    towards it, and a token that authenticated successfully from that same
+    IP in the last 48 hours still passes while the IP is blocked, until it
+    fails authentication from that IP. This is the only per-IP limit on this
+    API.
 
     ## Errors
 
@@ -241,6 +258,28 @@ info:
     (`allowed_checkin_weekdays`, `allowed_checkout_weekdays`) are ISO 8601:
     `1` = Monday … `7` = Sunday; `null` always means "no restriction", never
     "none allowed".
+
+    ## Partner discount (since 1.7.0)
+
+    A property may let you give the guest a discount it pays for itself — for
+    example a last-minute price cut. The limit is a whole percentage set per
+    property on your line (`0` = no discount allowed, the default). Every
+    quote tells you the most you may give for that stay
+    (`partner_discount_limit_minor`): the limit applied to the accommodation
+    lines (`accommodation` + `promotion`) only — the local tax and any other
+    line are never discounted. In CZK the cap is rounded down to whole crowns.
+
+    To use it, send `partner_discount` (`amount_minor`, `reason`) when you
+    confirm or modify a reservation, and charge the guest the quote's total
+    minus that amount. GlampSys never infers a discount from a lower payment:
+    without `partner_discount` a lower payment is still `409 PRICE_MISMATCH`.
+    The reservation is stored at the discounted price, its `breakdown` gains a
+    negative `partner_discount` line, and a later cancellation fee is
+    computed from the discounted price. A discount above the cap is
+    `422 BUSINESS_RULE_VIOLATION` with `details.rule = PARTNER_DISCOUNT_LIMIT`
+    and nothing changes. The cap is re-checked against the line's limit in
+    force at confirmation, so a limit lowered after the quote wins. In the
+    sandbox the limit is a fixed 30 %, so you can test both outcomes.
 
     ## Forward compatibility
 
@@ -757,6 +796,16 @@ paths:
         `409 PRICE_MISMATCH` and nothing is created. A difference inside the
         tolerance is accepted and recorded for the operator.
 
+        **Partner discount (1.7.0).** If the property allows it on your line,
+        you may give the guest a discount the property pays for: send
+        `partner_discount` and charge the quote's total minus
+        `partner_discount.amount_minor`. The payment is then checked against
+        that lower amount (your tolerance still applies on top), and the
+        reservation is stored at the discounted price with a negative
+        `partner_discount` line in its `breakdown`. The most you may give is
+        the quote's `partner_discount_limit_minor`, re-computed from the
+        line's limit in force right now. See *Partner discount* above.
+
         `Idempotency-Key` is required. Retrying the same key with the same
         body after a network timeout returns the same reservation (with
         `Idempotent-Replayed: true`), never a second one.
@@ -782,15 +831,16 @@ paths:
 
         | Check | Error |
         |---|---|
-        | JSON shape, required fields, `consents.terms` and `consents.gdpr` both `true`, `payment.status` is `paid`, real timestamps, `partner_reservation_id` format | `400 INVALID_REQUEST` (`details.field`) |
+        | JSON shape, required fields, `consents.terms` and `consents.gdpr` both `true`, `payment.status` is `paid`, real timestamps, `partner_reservation_id` format, `partner_discount` shape (whole crowns in CZK) | `400 INVALID_REQUEST` (`details.field`) |
         | `Idempotency-Key` present | `400 IDEMPOTENCY_KEY_REQUIRED` |
         | `quote_id` is a held quote you created with this environment's token | `404 NOT_FOUND` |
         | the quote is not already confirmed | `409 QUOTE_ALREADY_USED` |
         | the quote was not released by you, and its hold expired less than 24 hours ago | `410 QUOTE_EXPIRED` (`details.status`) |
         | the unit is still mapped to you and active | `404 NOT_FOUND` (or `403 FORBIDDEN` when its location is paused for you) |
         | `partner_reservation_id` not used before by your account | `409 CONFLICT` |
+        | `partner_discount` (when sent) is at most the cap the line allows now | `422 BUSINESS_RULE_VIOLATION`, `details.rule = PARTNER_DISCOUNT_LIMIT` |
         | `payment.currency` equals the quote's currency | `409 PRICE_MISMATCH` |
-        | `payment.total_price_minor` within your tolerance of the quote's `total_price_minor` | `409 PRICE_MISMATCH` |
+        | `payment.total_price_minor` within your tolerance of the quote's `total_price_minor` minus `partner_discount.amount_minor` | `409 PRICE_MISMATCH` |
         | late payment only: the stay can still be sold (see above) | `409 UNAVAILABLE`, `details.reason = HOLD_EXPIRED` |
         | the location's owner has not paused sales over the held dates | `409 UNAVAILABLE`, `details.reason = SALES_PAUSED` |
 
@@ -825,30 +875,61 @@ paths:
           application/json:
             schema:
               $ref: "#/components/schemas/ConfirmReservationBody"
-            example:
-              quote_id: q_01J9Z8QXG3K4M5N6P7Q8R9S0T1
-              partner_reservation_id: GCZ-938482
-              partner_reservation_reference: GCZ-ORDER-99182
-              guest:
-                first_name: Jana
-                last_name: Nováková
-                email: jana.novakova@example.com
-                phone: "+420700123456"
-                language: cs
-                nationality: CZ
-              consents:
-                terms: true
-                gdpr: true
-                accepted_at: "2026-09-10T08:04:30.000Z"
-                source: glamping_cz_checkout
-                terms_url: "https://glamping.cz/terms"
-                cancellation_policy_url: "https://glamping.cz/storno"
-              payment:
-                status: paid
-                total_price_minor: 648900
-                currency: CZK
-                paid_at: "2026-09-10T08:04:52.000Z"
-              notes: "We will arrive around 18:00."
+            examples:
+              quotedPrice:
+                summary: The guest paid the quoted price
+                value:
+                  quote_id: q_01J9Z8QXG3K4M5N6P7Q8R9S0T1
+                  partner_reservation_id: GCZ-938482
+                  partner_reservation_reference: GCZ-ORDER-99182
+                  guest:
+                    first_name: Jana
+                    last_name: Nováková
+                    email: jana.novakova@example.com
+                    phone: "+420700123456"
+                    language: cs
+                    nationality: CZ
+                  consents:
+                    terms: true
+                    gdpr: true
+                    accepted_at: "2026-09-10T08:04:30.000Z"
+                    source: glamping_cz_checkout
+                    terms_url: "https://glamping.cz/terms"
+                    cancellation_policy_url: "https://glamping.cz/storno"
+                  payment:
+                    status: paid
+                    total_price_minor: 648900
+                    currency: CZK
+                    paid_at: "2026-09-10T08:04:52.000Z"
+                  notes: "We will arrive around 18:00."
+              withPartnerDiscount:
+                summary: A last-minute partner discount (1.7.0)
+                description: The quote totals 648 900 and allows up to
+                  189 000 (30 % of the accommodation line). You give the
+                  guest 100 000 off and charge 548 900.
+                value:
+                  quote_id: q_01J9Z8QXG3K4M5N6P7Q8R9S0T1
+                  partner_reservation_id: GCZ-938483
+                  guest:
+                    first_name: Jana
+                    last_name: Nováková
+                    email: jana.novakova@example.com
+                    phone: "+420700123456"
+                    language: cs
+                    nationality: CZ
+                  consents:
+                    terms: true
+                    gdpr: true
+                    accepted_at: "2026-09-10T08:04:30.000Z"
+                    source: glamping_cz_checkout
+                  payment:
+                    status: paid
+                    total_price_minor: 548900
+                    currency: CZK
+                    paid_at: "2026-09-10T08:04:52.000Z"
+                  partner_discount:
+                    amount_minor: 100000
+                    reason: last_minute
       responses:
         "201":
           description: Reservation created (or, for a replayed
@@ -880,8 +961,8 @@ paths:
           $ref: "#/components/responses/Gone"
         "413":
           $ref: "#/components/responses/PayloadTooLarge"
-        "429":
-          $ref: "#/components/responses/TooManyRequests"
+        "422":
+          $ref: "#/components/responses/UnprocessableEntity"
 
   /reservations:
     get:
@@ -1025,6 +1106,15 @@ paths:
         dates. Cancellation terms do not change: the reservation keeps those
         frozen when you confirmed it.
 
+        **Partner discount (1.7.0).** Send `partner_discount` to store the new
+        stay at the modification quote's total minus the discount. The cap is
+        re-computed from the modification quote and the line's limit in force
+        now; above it is `422 BUSINESS_RULE_VIOLATION` with
+        `details.rule = PARTNER_DISCOUNT_LIMIT` and the reservation stays as
+        it was. A discount given earlier does **not** carry over: without
+        `partner_discount` the reservation gets the modification quote's full
+        price.
+
         A cancelled reservation, a completed stay and one the property moved
         to its waitlist cannot be modified (`409 CONFLICT`). A quote created
         for another reservation, or without `modifies_partner_reservation_id`,
@@ -1046,6 +1136,9 @@ paths:
               $ref: "#/components/schemas/ModifyReservationBody"
             example:
               quote_id: q_01J9Z8QXG3M0P1Q2R3S4T5V6W7
+              partner_discount:
+                amount_minor: 50000
+                reason: last_minute
       responses:
         "200":
           description: Reservation updated.
@@ -1075,8 +1168,6 @@ paths:
           $ref: "#/components/responses/PayloadTooLarge"
         "422":
           $ref: "#/components/responses/UnprocessableEntity"
-        "429":
-          $ref: "#/components/responses/TooManyRequests"
 
   /reservations/{partner_reservation_id}/cancel:
     post:
@@ -1161,8 +1252,6 @@ paths:
           $ref: "#/components/responses/CancelConflict"
         "413":
           $ref: "#/components/responses/PayloadTooLarge"
-        "429":
-          $ref: "#/components/responses/TooManyRequests"
 
   /ping:
     get:
@@ -1595,7 +1684,9 @@ components:
           (`details.expected_currency`, `details.received_currency`), or
           `payment.total_price_minor` is outside your tolerance
           (`details.expected_total_minor`, `details.received_total_minor`,
-          `details.tolerance_minor`, `details.currency`).
+          `details.tolerance_minor`, `details.currency`; with a
+          `partner_discount` the expected total is already after the
+          discount and `details.partner_discount_minor` repeats it).
         - `UNAVAILABLE` — the stay can no longer be sold:
           `details.reason = HOLD_EXPIRED` (late payment after the hold
           expired and the dates are gone) or `SALES_PAUSED` (the owner
@@ -1681,8 +1772,11 @@ components:
       description: Syntactically valid but rejected by a business rule —
         `error.details.rule` says which one (`CURRENCY`, `CAPACITY`,
         `BOOKING_WINDOW`, `OUT_OF_SEASON`, `ARRIVAL_DAY`, `DEPARTURE_DAY`,
-        `MIN_STAY`, and for a change of a reservation `PROPERTY_CHANGE` or
-        `CURRENCY_CHANGE`), and the rest of `details` carries the rule's limit.
+        `MIN_STAY`, for a change of a reservation `PROPERTY_CHANGE` or
+        `CURRENCY_CHANGE`, and on confirm or modify `PARTNER_DISCOUNT_LIMIT`
+        with `requested_discount_minor`, `max_discount_minor`,
+        `max_discount_percent` and `currency`), and the rest of `details`
+        carries the rule's limit.
       headers:
         X-Request-ID:
           $ref: "#/components/headers/RequestId"
@@ -1719,7 +1813,11 @@ components:
         Rate limit exceeded for this endpoint's class (read, quote, or write;
         `details.class`) — or, on `POST /quotes` with `hold: true`, a hold cap
         reached (`details.rule = HOLD_LIMIT`, `details.scope` = `partner` or
-        `unit`). Respect `Retry-After`.
+        `unit`). Respect `Retry-After`. Never returned by confirming,
+        modifying or cancelling a reservation for exceeding a rate limit or
+        hold cap. Any endpoint may also return it with
+        `details.rule = AUTH_FAILURES` when the source IP sent more than 100
+        requests that failed authentication within 15 minutes.
       headers:
         X-Request-ID:
           $ref: "#/components/headers/RequestId"
@@ -1796,6 +1894,7 @@ components:
             amount_minor: 18900
             per_person_per_night_minor: 2100
         total_price_minor: 648900
+        partner_discount_limit_minor: 189000
         cancellation_milestones:
           - days_before_checkin: 7
             charge_percent: 0
@@ -2507,7 +2606,12 @@ components:
 
     QuoteBreakdownItemType:
       type: string
-      enum: [accommodation, promotion, local_tax]
+      enum: [accommodation, promotion, local_tax, partner_discount]
+      description: >-
+        `partner_discount` (1.7.0) appears only in a reservation's
+        `breakdown`, and only when the reservation was confirmed or modified
+        with `partner_discount` — a negative line for the discount the
+        property pays for. A quote never carries it.
 
     QuoteBreakdownItem:
       type: object
@@ -2520,7 +2624,8 @@ components:
           description: Human-readable, safe to show to the guest as-is.
         amount_minor:
           type: integer
-          description: Can be negative for `promotion`.
+          description: Can be negative for `promotion`; always negative for
+            `partner_discount`.
 
     QuoteNightlyItem:
       type: object
@@ -2641,6 +2746,17 @@ components:
                   type: integer
         total_price_minor:
           type: integer
+        partner_discount_limit_minor:
+          type: integer
+          minimum: 0
+          description: >-
+            Added in 1.7.0 (always present from then on). The most you may
+            send as `partner_discount.amount_minor` when confirming this
+            quote, in the quote's currency: the line's discount limit (whole
+            percent) applied to the `accommodation` + `promotion` lines only,
+            rounded down (to whole crowns in CZK). `0` = the property does not
+            allow a partner discount on your line. Informational — confirm
+            re-computes it from the limit in force at that moment.
         cancellation_milestones:
           type: array
           description: What cancelling would cost at each policy milestone,
@@ -2762,6 +2878,28 @@ components:
           maxLength: 2000
           description: The guest's message to the property (arrival time,
             wishes). Shown to the property's staff.
+        partner_discount:
+          $ref: "#/components/schemas/PartnerDiscount"
+
+    PartnerDiscount:
+      type: object
+      description: >-
+        Added in 1.7.0. A discount you gave the guest that the property pays
+        for, within the limit the property allows on your line (see the
+        quote's `partner_discount_limit_minor`). Omit it when there is no
+        discount — GlampSys never infers one from a lower payment.
+      required: [amount_minor, reason]
+      properties:
+        amount_minor:
+          type: integer
+          minimum: 1
+          description: The discount in the quote's currency, minor units. In
+            CZK whole crowns only (a multiple of 100), like the breakdown
+            lines.
+        reason:
+          type: string
+          enum: [last_minute]
+          description: Why you gave it. New values may be added.
 
     ReservationStatus:
       type: string
@@ -2855,7 +2993,10 @@ components:
         breakdown:
           type: array
           description: The quote's price lines; they sum to
-            `total_price_minor`.
+            `total_price_minor`. A reservation confirmed or modified with
+            `partner_discount` (1.7.0) carries one more, negative
+            `partner_discount` line, and `total_price_minor` is the
+            discounted price.
           items:
             $ref: "#/components/schemas/QuoteBreakdownItem"
         cancellation_fee_minor:
@@ -2903,6 +3044,8 @@ components:
           type: string
           description: A held quote created with this reservation's
             `partner_reservation_id` as `modifies_partner_reservation_id`.
+        partner_discount:
+          $ref: "#/components/schemas/PartnerDiscount"
 
     CancelReservationBody:
       type: object
@@ -3159,10 +3302,16 @@ components:
 
                 - `RATE_LIMITED`: `class` (`read`, `quote`, `write`) and
                   `limit` for a rate limit; `rule: HOLD_LIMIT`, `scope`
-                  (`partner`, `unit`) and `limit` for a hold cap.
+                  (`partner`, `unit`) and `limit` for a hold cap;
+                  `rule: AUTH_FAILURES` and `limit` when the source IP sent
+                  too many requests that failed authentication.
                 - `BUSINESS_RULE_VIOLATION`: `rule` (`CURRENCY`, `CAPACITY`,
                   `BOOKING_WINDOW`, `OUT_OF_SEASON`, `ARRIVAL_DAY`,
-                  `DEPARTURE_DAY`, `MIN_STAY`) plus that rule's limit.
+                  `DEPARTURE_DAY`, `MIN_STAY`, `PROPERTY_CHANGE`,
+                  `CURRENCY_CHANGE`, `PARTNER_DISCOUNT_LIMIT`) plus that
+                  rule's limit — for `PARTNER_DISCOUNT_LIMIT`
+                  `requested_discount_minor`, `max_discount_minor`,
+                  `max_discount_percent` and `currency`.
                 - `UNAVAILABLE`: `reason: PRICE_NOT_CONFIGURED` (with
                   `dates`) when some nights have no price; on
                   `POST /reservations/confirm` `reason: HOLD_EXPIRED` (late
@@ -3170,7 +3319,9 @@ components:
                   absent when the dates are simply taken.
                 - `PRICE_MISMATCH`: `expected_currency` and
                   `received_currency`, or `expected_total_minor`,
-                  `received_total_minor`, `tolerance_minor` and `currency`.
+                  `received_total_minor`, `tolerance_minor` and `currency`
+                  (plus `partner_discount_minor` when you sent a
+                  `partner_discount`).
                 - `QUOTE_EXPIRED`: `status` (`expired` or `cancelled`) and
                   `expires_at` of the quote's hold.
                 - `CONFLICT`: `reason: DUPLICATE_PARTNER_RESERVATION_ID` when

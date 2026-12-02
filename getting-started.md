@@ -27,6 +27,7 @@ in the sandbox.
 | `POST /reservations/{partner_reservation_id}/cancel` | live (1.4.0) — cancel a reservation and release its nights |
 | webhooks `availability.changed`, `reservation.cancelled`, `reservation.modified`, `reservation.restored`, `webhook.test` | live (1.5.0) — GlampSys pushes changes you did not make |
 | `POST /reservations/{partner_reservation_id}/modify` | live (1.6.0) — change dates, unit or guests through a new quote |
+| `partner_discount` on confirm and modify, `partner_discount_limit_minor` on quotes | live (1.7.0) — a discount the property pays for, within its limit |
 
 Every operation of the first release is live. When we publish an operation
 ahead of its go-live, it carries `x-status: planned` in the contract, so you can
@@ -55,6 +56,12 @@ work for an agreed overlap.
 A missing, unknown or revoked token returns `401 UNAUTHORIZED`. A valid token
 whose access is closed — your account is paused, or your source IP is outside
 the configured allow-list — returns `403 FORBIDDEN`.
+
+The IP allow-list is optional; without one, any source IP may call with a valid
+token. Send us the addresses you call from as IPv4 addresses (`203.0.113.10`)
+or IPv4 CIDR ranges (`203.0.113.0/24`). IPv6 is matched only as an exact single
+address — IPv6 ranges are not supported, so if your servers call over IPv6
+from changing addresses, ask us to leave the allow-list off.
 
 Start by calling `GET /ping`. It checks the token and tells you how many units
 you can reach, without creating a reservation or holding inventory. Read
@@ -286,6 +293,20 @@ you applied last.
   `422 BUSINESS_RULE_VIOLATION` with `details.rule = "CURRENCY"`), the rate is
   fixed into `fx_rate` for the life of the quote.
 
+### Partner discount (1.7.0)
+
+A property may let you give the guest a discount it pays for itself (for
+example last minute). Each quote's `partner_discount_limit_minor` is the most
+you may give for that stay — `0` when the property does not allow one. Send
+`partner_discount: { "amount_minor": …, "reason": "last_minute" }` with the
+confirmation (or modification) and charge the guest the quote's total minus
+that amount. The reservation is stored at the discounted price and its
+`breakdown` gains a negative `partner_discount` line. Above the cap the answer
+is `422 BUSINESS_RULE_VIOLATION`, `details.rule = "PARTNER_DISCOUNT_LIMIT"`,
+and nothing changes. A lower payment without `partner_discount` is still
+`409 PRICE_MISMATCH` — GlampSys never guesses a discount. The local tax is
+never discounted. In the sandbox the limit is a fixed 30 %.
+
 ### When a quote is refused
 
 The checks run in a fixed order and the first failing one is returned —
@@ -341,6 +362,20 @@ Every error has the same envelope:
 }
 ```
 
+| HTTP | `error.code` |
+|---|---|
+| 400 | `INVALID_REQUEST`, `IDEMPOTENCY_KEY_REQUIRED` |
+| 401 | `UNAUTHORIZED` |
+| 403 | `FORBIDDEN` |
+| 404 | `NOT_FOUND` |
+| 409 | `CONFLICT`, `UNAVAILABLE`, `PRICE_MISMATCH`, `QUOTE_ALREADY_USED`, `IDEMPOTENCY_KEY_REUSED` |
+| 410 | `QUOTE_EXPIRED` |
+| 413 | `PAYLOAD_TOO_LARGE` — the request body is over 64 kB (`details.max_bytes`); do not retry unchanged |
+| 422 | `BUSINESS_RULE_VIOLATION` |
+| 429 | `RATE_LIMITED` |
+| 500 | `INTERNAL_ERROR` |
+| 503 | `TEMPORARILY_UNAVAILABLE` |
+
 Build your integration on `error.code`, not on `message` — the message is for
 humans and may change. Log `request_id`; it is also returned in the
 `X-Request-ID` header of **every** response, successful ones included, and it
@@ -366,6 +401,29 @@ requests still have their own limit. Over the limit you get
 `error.details.class` says which limit it was; a `429` with
 `error.details.rule = "HOLD_LIMIT"` is the hold cap described above, not a
 request rate.
+
+**A paid reservation is never refused because of a limit.** Confirming,
+modifying and cancelling a reservation (`POST /reservations/confirm`,
+`…/modify`, `…/cancel`) count towards the `write` limit but never get a
+`429`, even when that limit is used up — the guest has already paid you, so
+the call always goes through. We treat going over the write limit as an
+anomaly and look into it on our side; you do not need to do anything.
+`DELETE /quotes/{quote_id}` is still limited: on a `429` wait `Retry-After`
+and release the hold again, or let it expire on its own.
+
+**Failed authentication is capped per source IP.** Requests that do not
+authenticate — answered `401 UNAUTHORIZED` or `403 FORBIDDEN` because the
+token is missing, unknown or revoked, the account is paused, or the IP is
+outside your allow-list — are counted per source IP address. After 100 of
+them within 15 minutes, further requests from that IP get `429 RATE_LIMITED`
+with `error.details.rule = "AUTH_FAILURES"` and a `Retry-After` header (the
+seconds until the 15 minutes are up). Successfully authenticated requests
+never count towards this cap, however many you send. A token that has
+authenticated successfully **from that same IP** in the last 48 hours keeps
+working even while the IP is blocked — so one worker stuck on an old token
+does not stop your other servers there. The exception ends as soon as the
+token fails authentication from that IP (revoked, account paused, IP removed
+from the allow-list). Fix the failing token rather than retrying it.
 
 ## Webhooks
 

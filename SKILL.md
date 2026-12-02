@@ -103,7 +103,11 @@ true on `check_out`; the number of nights is at least `min_stay` of the
 **Errors and retries.** `429` comes with `Retry-After` in seconds — wait that
 long. Retry `5xx` and network failures with exponential backoff and jitter. Do
 not retry other `4xx`, except `408`. Default limits per partner and minute:
-read 600, quote 300, write 600; the classes are independent.
+read 600, quote 300, write 600; the classes are independent. Confirm, modify
+and cancel of a reservation count towards `write` but are never answered with
+`429` — a paid reservation is never refused for rate-limit reasons (since
+1.6.1). `DELETE /quotes/{quote_id}` can still get `429`. A body over 64 kB is
+`413 PAYLOAD_TOO_LARGE` — do not retry it unchanged.
 
 ```ts
 const BASE = "https://glampsys.cz/api/partner/v1";
@@ -284,6 +288,16 @@ GET    /reservations?updated_since=…   reconciliation of what changed on Glamp
   `HOLD_EXPIRED` if not), then `410`.
 - You settle the price difference with the guest; GlampSys records it, sends
   the guest nothing and moves its planned arrival/stay emails.
+
+**Partner discount (live since 1.7.0).**
+
+- Only within the quote's `partner_discount_limit_minor` (`0` = not allowed).
+  Send `partner_discount { amount_minor, reason: "last_minute" }` on confirm
+  or modify and charge the guest `total_price_minor − amount_minor`.
+- Never lower the payment without sending `partner_discount` — that is
+  `409 PRICE_MISMATCH`. Above the cap → `422`, `rule: PARTNER_DISCOUNT_LIMIT`.
+- CZK amounts in whole crowns. A modification does not inherit an earlier
+  discount. Sandbox limit: 30 %.
 
 ## Sandbox acceptance checklist
 

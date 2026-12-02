@@ -8,6 +8,83 @@ adds something, a **patch** fixes documentation or examples.
 We add fields to responses without a version bump. Treat unknown fields and
 unknown enum values as valid.
 
+## 1.7.0 — 2026-11-26
+
+### Added
+
+- **Partner discount paid by the property.** A property can now allow you
+  to give the guest a discount it pays for itself — for example a last-minute
+  price cut. The limit is a whole percentage (0–50) set per property on your
+  line; the default `0` means no discount.
+  - `Quote` carries `partner_discount_limit_minor` (`POST /quotes` and
+    `GET /quotes/{quote_id}`): the most you may give for that stay, in the
+    quote's currency — the limit applied to the `accommodation` and
+    `promotion` lines only, rounded down (whole crowns in CZK). The local
+    tax is never discounted.
+  - `POST /reservations/confirm` and
+    `POST /reservations/{partner_reservation_id}/modify` accept an optional
+    `partner_discount` object: `amount_minor` (integer ≥ 1, whole crowns in
+    CZK) and `reason` (`last_minute`). Charge the guest the quote's total
+    minus `amount_minor`; the payment check compares against that lower
+    amount, your tolerance still applies on top.
+  - A discount above the cap (re-computed from the line's limit in force at
+    that moment) is `422 BUSINESS_RULE_VIOLATION` with
+    `details.rule = PARTNER_DISCOUNT_LIMIT` and `details`
+    `requested_discount_minor`, `max_discount_minor`, `max_discount_percent`,
+    `currency`. Nothing is created or changed and the hold stays.
+  - The reservation is stored at the discounted price: `total_price_minor`
+    is the discounted price and `breakdown` gains a negative line of the new
+    type `partner_discount`, so the lines still sum to the total. A later
+    cancellation fee is computed from the discounted price.
+  - On a modification a discount given earlier does not carry over — send
+    `partner_discount` again if the new price is discounted too.
+  - In the sandbox the limit is a fixed 30 %, so you can test an accepted
+    and a refused discount.
+
+### Unchanged
+
+- Without `partner_discount` everything works exactly as in 1.6.0: GlampSys
+  never infers a discount from a lower payment, which is still
+  `409 PRICE_MISMATCH`.
+- `409 PRICE_MISMATCH` on confirm now also lists
+  `details.partner_discount_minor` when you sent a discount, and
+  `expected_total_minor` is then the price after the discount.
+
+## 1.6.1 — 2026-11-25
+
+### Fixed
+
+- **A paid reservation is never refused because of a rate limit.**
+  `POST /reservations/confirm`, `POST /reservations/{partner_reservation_id}/modify`
+  and `POST /reservations/{partner_reservation_id}/cancel` still count towards
+  the `write` limit, but no longer return `429 RATE_LIMITED` when it is used
+  up — the call goes through and GlampSys looks into the overrun on its side.
+  The three operations no longer list `429` among their responses.
+  `DELETE /quotes/{quote_id}` is still limited.
+- Partner API requests no longer count towards GlampSys's general per-IP
+  limit for the whole application. Before, several hundred requests a minute
+  from one server could be refused below the documented per-partner limits,
+  with a body outside this contract (no `error.code`). Only the limits
+  documented here apply now.
+
+### Added
+
+- **Failed authentication is capped per source IP.** After 100 requests that
+  fail authentication (`401`, or `403` for a paused account or an IP outside
+  the allow-list) from one IP within 15 minutes, further requests from that IP
+  get `429 RATE_LIMITED` with `error.details.rule = AUTH_FAILURES` and
+  `Retry-After`. Successfully authenticated requests never count towards it,
+  and a token that authenticated successfully from that same IP in the last
+  48 hours still passes while the IP is blocked, until it fails
+  authentication from that IP. This replaces the general per-IP limit for
+  requests with a bad token.
+
+### Documentation
+
+- Getting started lists every error code with its HTTP status, including
+  `413 PAYLOAD_TOO_LARGE` (body over 64 kB), and says what the IP allow-list
+  accepts: IPv4 addresses and IPv4 CIDR ranges; IPv6 only as exact addresses.
+
 ## 1.6.0 — 2026-11-04
 
 ### Live
